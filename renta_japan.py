@@ -15,7 +15,8 @@ from urllib.parse import urlsplit, urlunsplit
 from bs4 import BeautifulSoup, Tag, ResultSet
 from pathlib import Path
 from dataclasses import dataclass, field, fields
-from typing import Literal, Any, AsyncGenerator, Union, Optional
+import warnings
+from typing import Literal, Any, AsyncGenerator, Callable, Union, Optional
 from Crypto.Cipher import AES
 
 from enovel2epub import ENovelEpubBuilder
@@ -56,7 +57,8 @@ def unescapeJS(s):
 @dataclass
 class Book:
     title: str
-    is_free: bool
+    is_owned: bool  # purchased or rented (data-read="1")
+    is_free: bool   # public or member-only free
     read_url: str
 
 _JS_COMMENT_OR_STRING = re.compile(
@@ -86,7 +88,8 @@ def extract_js_vars(script: str) -> dict[str, str]:
 
 class RentaJapanClient:
     # WEB_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:149.0) Gecko/20100101 Firefox/149.0"
-    MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) MedusaBookReader/5.7.6"
+    MOBILE_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) MedusaBookReader/6.0.3 RentaApp-iOS/6.0.3"
+    APP_USER_AGENT = "MedusaBookReader/6.0.3 RentaApp-iOS/6.0.3"
 
     def __init__(self, 
         client: httpx.AsyncClient | None = None, 
@@ -178,13 +181,20 @@ class RentaJapanClient:
         base_url = httpx.URL('https://renta.papy.co.jp')
         if items:
             for item in items:
-                title = item.select_one('h3.volume-item__title').text
-                is_free = bool(int(item.select_one('div.purchase-option--free')['data-free']))
-                read_url = item.select_one('div.volume-item__read-actions > a')['href']
-                if item.select_one('div.volume-item__read-actions > a')['data-read'] != '1':
+                title = item.select_one('h3.volume-item__title').text.strip()
+                read_btn = item.select_one('div.volume-item__read-actions > a')
+                is_owned = read_btn.get('data-read') == '1'
+                free_el = item.select_one('div.purchase-option--free[data-free]')
+                menfree_el = item.select_one('div.purchase-option--free[data-menfree]')
+                is_free = (
+                    (free_el is not None and free_el.get('data-free') == '1')
+                    or (menfree_el is not None and menfree_el.get('data-menfree') == '1')
+                )
+                read_url = read_btn['href']
+                if not is_owned and not is_free:
                     read_url += '&smpl=1'
                 read_url = str(base_url.join(read_url))
-                title_list.append(Book(title, is_free, read_url))
+                title_list.append(Book(title, is_owned, is_free, read_url))
         return series_title, title_list
 
     @staticmethod
@@ -205,24 +215,14 @@ class RentaJapanClient:
         target_dir: Path, 
         max_workers: int = 8, 
         progress: Union['Progress', None] = None,
+        use_native: bool = False,
     ) -> AsyncGenerator[tuple[str, int | None], None]:
 
         if not viewer_url.path.startswith('/read'):
             return
         
         sem = asyncio.Semaphore(max_workers)
-        
-        async def get_pack_file(temp: Path, url: str, ext: str, name: str, start_pos: int, size: int):
-            async with sem:
-                temp.mkdir(exist_ok=True, parents=True)
-                async with aiofiles.open(temp / f"{name}.{ext}", mode='wb') as f:
-                    range_headers = self.client.headers.copy()
-                    range_headers['Range'] = f'bytes={start_pos}-{start_pos + size - 1}'
-                    async with self.client.stream("GET", url, headers=range_headers) as stream:
-                        async for b in stream.aiter_bytes():
-                            await f.write(b)
-                return f"{name}.{ext}"
-            
+
         def zip_epub(file_path: Path, root_dir: Path, files: list[Path]):
             with zipfile.ZipFile(file_path, mode='w', compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
                 zf.writestr('mimetype', b'application/epub+zip', compress_type=zipfile.ZIP_STORED)
@@ -239,25 +239,16 @@ class RentaJapanClient:
                 async with aiofiles.open(fpath, mode='wb') as f:
                     await f.write(res.content)
 
-        temp_dir = target_dir / 'temp'
-        temp_dir.mkdir(parents=True, exist_ok=True)
-
-        res = await self.client.get(viewer_url)
-        res.raise_for_status()
-
-        viewer = BeautifulSoup(res.text, 'lxml')
-        script = viewer.select_one('script').text
-
-        jsvars = extract_js_vars(script)
-
-        if 'CDN_URL' in jsvars and 'CDN_DATA_URL' in jsvars and 'CDN_CONTENTS_URL' in jsvars:
-            # NOVEL
+        async def build_and_pack_v2_novel(
+            metadata_url: str,
+            contents_url: str,
+            img_url_builder: Callable[[str], str],
+            img_headers: dict[str, str] | None,
+            fallback_title: str,
+        ) -> AsyncGenerator[tuple[str, int | None], None]:
             yield ("Fetching novel data", None)
-            res_metadata: httpx.Response
-            res_contents: httpx.Response
-
             res_metadata, res_contents = await asyncio.gather(
-                self.client.get(jsvars['CDN_DATA_URL']), self.client.get(jsvars['CDN_CONTENTS_URL'])
+                self.client.get(metadata_url), self.client.get(contents_url)
             )
             res_metadata.raise_for_status()
             res_contents.raise_for_status()
@@ -268,36 +259,218 @@ class RentaJapanClient:
             contents = json.loads(raw_contents)
             metadata = json.loads(res_metadata.text)
 
+            temp_dir = target_dir / 'temp'
+            temp_dir.mkdir(parents=True, exist_ok=True)
             yield ("Building EPUB", None)
             images_to_download = await ViewNovelEpubBuilder.build(metadata, contents, temp_dir)
 
             if images_to_download:
-                cdn_base = jsvars['CDN_URL'].rstrip('/')
-                img_headers = {"Referer": "https://renta.papy.co.jp/"}
                 total_images = len(images_to_download)
                 yield ("Downloading images", total_images)
                 tasks = [
                     asyncio.create_task(
-                        simple_download(
-                            f"{cdn_base}/images/{img_name}?date=renta",
-                            save_path,
-                            headers=img_headers,
-                        )
+                        simple_download(img_url_builder(img_name), save_path, headers=img_headers)
                     )
                     for img_name, save_path in images_to_download.items()
                 ]
-                for task in asyncio.as_completed(tasks):
-                    await task
-                    yield ("Downloading images", total_images)
+                try:
+                    for task in asyncio.as_completed(tasks):
+                        await task
+                        yield ("Downloading images", total_images)
+                except BaseException:
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
 
             yield ("Packing EPUB", None)
             build_dir = temp_dir / 'build'
             epub_files = sorted(p for p in build_dir.rglob('*') if p.is_file())
-            title = metadata.get('title') or (metadata.get('titles') or [jsvars.get('PRD_ID', 'novel')])[0]
+            title = metadata.get('title') or (metadata.get('titles') or [fallback_title])[0]
             epub_path = target_dir / f"{getLegalPath(title)}.epub"
             await asyncio.to_thread(zip_epub, epub_path, build_dir, epub_files)
             shutil.rmtree(build_dir, ignore_errors=True)
             yield ("Done", None)
+
+        def detect_image_ext(payload: bytes) -> str:
+            if payload[:3] == b'\xff\xd8\xff':
+                return 'jpg'
+            if payload[:8] == b'\x89PNG\r\n\x1a\n':
+                return 'png'
+            if payload[:4] == b'RIFF' and payload[8:12] == b'WEBP':
+                return 'webp'
+            if payload[:6] in (b'GIF87a', b'GIF89a'):
+                return 'gif'
+            return 'jpg'
+
+        if use_native:
+            ser = viewer_url.params.get('ser')
+            if not ser:
+                raise ValueError(f"Missing 'ser' query parameter in viewer URL: {viewer_url}")
+
+            yield ("Requesting native download", None)
+            res_dl = await self.client.post(
+                f"https://renta.papy.co.jp/read/download?ser={ser}&format=epub",
+                headers={"User-Agent": self.APP_USER_AGENT},
+            )
+            res_dl.raise_for_status()
+            dl_info = res_dl.json()
+
+            fmt = dl_info.get("format")
+            files = dl_info.get("files") or {}
+            title_info = dl_info.get("title") or {}
+            series_info = dl_info.get("series") or {}
+            title = title_info.get("name") or dl_info.get("prdId") or ser
+
+            if fmt == "epub" and "epub" in files:
+                target_dir.mkdir(parents=True, exist_ok=True)
+                epub_path = target_dir / f"{getLegalPath(title)}.epub"
+                tmp_epub_path = epub_path.with_suffix(".epub.part")
+                yield ("Downloading native EPUB", None)
+                try:
+                    async with self.client.stream("GET", files["epub"]) as stream:
+                        stream.raise_for_status()
+                        async with aiofiles.open(tmp_epub_path, mode="wb") as f:
+                            async for chunk in stream.aiter_bytes():
+                                await f.write(chunk)
+                    tmp_epub_path.replace(epub_path)
+                except BaseException:
+                    tmp_epub_path.unlink(missing_ok=True)
+                    raise
+                yield ("Done", None)
+                return
+
+            if fmt == "comic" and "idx" in files and "res" in files:
+                yield ("Fetching comic index", None)
+                res_idx = await self.client.get(files["idx"])
+                res_idx.raise_for_status()
+
+                idx_entries: list[tuple[str, int, int]] = []
+                for line in res_idx.text.splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    name, offset_s, size_s = line.split(",")
+                    idx_entries.append((name.strip(), int(offset_s), int(size_s)))
+
+                if not idx_entries:
+                    raise ValueError(f"Empty comic index returned for ser={ser}")
+
+                res_url = files["res"]
+                cbz_lock = asyncio.Lock()
+
+                async def fetch_pack_page(name: str, start_pos: int, size: int, zf: zipfile.ZipFile):
+                    async with sem:
+                        res_chunk = await self.client.get(
+                            res_url,
+                            headers={"Range": f"bytes={start_pos}-{start_pos + size - 1}"},
+                        )
+                        res_chunk.raise_for_status()
+                        if res_chunk.status_code == 206:
+                            payload = res_chunk.content
+                            if len(payload) != size:
+                                raise ValueError(
+                                    f"Truncated range response for {name}: expected {size}B, got {len(payload)}B"
+                                )
+                        elif res_chunk.status_code == 200 and len(res_chunk.content) >= start_pos + size:
+                            payload = res_chunk.content[start_pos : start_pos + size]
+                        else:
+                            raise ValueError(f"Unexpected range status {res_chunk.status_code} for {name}")
+                        ext = detect_image_ext(payload)
+                        async with cbz_lock:
+                            zf.writestr(f"{name}.{ext}", payload)
+
+                target_dir.mkdir(parents=True, exist_ok=True)
+                cbz_path = target_dir / f"{getLegalPath(title)}.cbz"
+                tmp_cbz_path = cbz_path.with_suffix(".cbz.part")
+
+                raw_vol = title_info.get("volume")
+                volume = int(raw_vol) if isinstance(raw_vol, int) or (isinstance(raw_vol, str) and raw_vol.isdigit()) else None
+                direction = dl_info.get("readingDirection")
+                manga_dir: Literal['Yes', 'No', 'Unknown', 'YesAndRightToLeft'] = (
+                    'YesAndRightToLeft' if direction == 'rtl' else ('No' if direction == 'ltr' else 'Unknown')
+                )
+                comic_info = ComicInfoMetadata(
+                    Title=title,
+                    Series=series_info.get("name"),
+                    Volume=volume,
+                    Writer=series_info.get("author"),
+                    Genre=series_info.get("genre"),
+                    LanguageISO='ja',
+                    PageCount=len(idx_entries),
+                    Manga=manga_dir,
+                ).generate_xml()
+
+                try:
+                    with zipfile.ZipFile(tmp_cbz_path, mode='w', compression=zipfile.ZIP_STORED) as zf:
+                        zf.writestr('ComicInfo.xml', comic_info)
+                        total_pages = len(idx_entries)
+                        yield ("Downloading native comic", total_pages)
+                        tasks = [
+                            asyncio.create_task(fetch_pack_page(name, offset, size, zf))
+                            for name, offset, size in idx_entries
+                        ]
+                        try:
+                            for task in asyncio.as_completed(tasks):
+                                await task
+                                yield ("Downloading native comic", total_pages)
+                        except BaseException:
+                            for task in tasks:
+                                task.cancel()
+                            await asyncio.gather(*tasks, return_exceptions=True)
+                            raise
+                    tmp_cbz_path.replace(cbz_path)
+                except BaseException:
+                    tmp_cbz_path.unlink(missing_ok=True)
+                    raise
+                yield ("Done", None)
+                return
+
+            if fmt == "novel" and "metadata" in files and "contents" in files:
+                notice = f"[yellow]No native EPUB for {title}; falling back to v2 JSON rebuild[/yellow]"
+                if progress is not None:
+                    progress.console.print(notice)
+                else:
+                    warnings.warn(f"No native EPUB for {title}; falling back to v2 JSON rebuild", stacklevel=2)
+
+                images_base = (files.get("imagesBase") or "").rstrip("/")
+                images_query = (files.get("imagesQuery") or "").lstrip("?")
+
+                def build_signed_img_url(img_name: str) -> str:
+                    base = f"{images_base}/{img_name}"
+                    return f"{base}?{images_query}" if images_query else base
+
+                async for step in build_and_pack_v2_novel(
+                    files["metadata"],
+                    files["contents"],
+                    build_signed_img_url,
+                    img_headers=None,
+                    fallback_title=title,
+                ):
+                    yield step
+                return
+
+            raise ValueError(f"Unsupported native download format: {fmt!r}")
+
+        res = await self.client.get(viewer_url)
+        res.raise_for_status()
+
+        viewer = BeautifulSoup(res.text, 'lxml')
+        script = viewer.select_one('script').text
+
+        jsvars = extract_js_vars(script)
+
+        if 'CDN_URL' in jsvars and 'CDN_DATA_URL' in jsvars and 'CDN_CONTENTS_URL' in jsvars:
+            # NOVEL (web viewer v2 JSON)
+            cdn_base = jsvars['CDN_URL'].rstrip('/')
+            async for step in build_and_pack_v2_novel(
+                jsvars['CDN_DATA_URL'],
+                jsvars['CDN_CONTENTS_URL'],
+                lambda img_name: f"{cdn_base}/images/{img_name}?date=renta",
+                img_headers={"Referer": "https://renta.papy.co.jp/"},
+                fallback_title=jsvars.get('PRD_ID', 'novel'),
+            ):
+                yield step
             
 
         elif 'url_base' in jsvars and 'eKey' in jsvars and 'ext' in jsvars and 'max_page' in jsvars:
@@ -442,15 +615,16 @@ if __name__ == "__main__":
             # console.print(res.serise, res.title)
 
             table = Table(
-                "No.", "Title",
+                "No.", "Title", "Access",
                 title=series_name,
                 show_lines=True,
             )
             num = 0
             for book in book_list:
+                status = "Owned/Rented" if book.is_owned else ("Free" if book.is_free else "-")
                 table.add_row(
-                    str(num := num + 1), book.title, 
-                    style='green' if ('smpl' not in book.read_url.split('?', 1)[1] or book.is_free) else ''
+                    str(num := num + 1), book.title, status,
+                    style='green' if (book.is_owned or book.is_free) else ''
                 )
             console.print(table)
         
@@ -489,16 +663,15 @@ if __name__ == "__main__":
                 total_task = progress.add_task('Products', total=len(book_list))
                 for book in book_list:
                     viewer_url = httpx.URL(book.read_url)
-                    if book.is_free: viewer_url = viewer_url.copy_remove_param('smpl')
                     task_id = progress.add_task('Starting', total=None)
-                    if ('smpl' in book.read_url.split('?', 1)[1] and not book.is_free):
+                    if not book.is_owned and not book.is_free:
                         console.print(f'[yellow]SKIP Unbought {book.title}[/yellow]')
                         progress.advance(total_task)
                         progress.remove_task(task_id)
                         continue
 
                     async for desc, total in client.download(
-                        viewer_url, output, progress=progress
+                        viewer_url, output, progress=progress, use_native=book.is_owned
                     ):
                         task = progress._tasks[task_id]
                         if total is None:
