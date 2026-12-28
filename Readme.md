@@ -54,6 +54,11 @@
 > 登入你的Renta! 账号
 > 
 > Cookies保存在`renta_japan_cookies.lwp`
+
+> [!CAUTION]
+>
+> 你必须关闭**Passkey**以使用邮件验证码登入
+
 * --email *TEXT*
 * --password *TEXT*
 
@@ -104,17 +109,18 @@ python renta_client.py series 123456
 ## 输出一览表
 * Renta! Japan
 
-  | 类型 | 输出格式 |
-  | --- | --- |
-  | 文学 | ePub（复原） |
-  | 纯图像 | CBZ（原图） |
+  | 平台 | 类型 | 输出格式 |
+  | ---| --- | --- |
+  | WEB | 文学 | ePub（复原） |
+  | APP | 文学 | ePub（完整） |
+  | ALL | 纯图像 | CBZ（原图） |
 
 * Renta! Taiwan 
 
   | 平台 | 类型 | 输出格式 |
   | --- | --- | --- |
   | WEB | 文学 | ePub（逐文件） |
-  | WEB | 纯图像 | CBZ（非原图）| 
+  | WEB | 纯图像 | CBZ（原图？）| 
   | WEB | 动画 | MP4（HLS） |
   | APP | 文学 | ePub（完整） |
   | APP | 纯图像 | ePub（完整） |
