@@ -489,6 +489,7 @@ if __name__ == "__main__":
                 total_task = progress.add_task('Products', total=len(book_list))
                 for book in book_list:
                     viewer_url = httpx.URL(book.read_url)
+                    if book.is_free: viewer_url = viewer_url.copy_remove_param('smpl')
                     task_id = progress.add_task('Starting', total=None)
                     if ('smpl' in book.read_url.split('?', 1)[1] and not book.is_free):
                         console.print(f'[yellow]SKIP Unbought {book.title}[/yellow]')
