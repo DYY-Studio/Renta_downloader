@@ -200,17 +200,17 @@ class RentaJapanClient:
                             await f.write(b)
                 return f"{name}.{ext}"
             
-        def zip_epub(file_path: Path, files: list[Path]):
+        def zip_epub(file_path: Path, root_dir: Path, files: list[Path]):
             with zipfile.ZipFile(file_path, mode='w', compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
                 zf.writestr('mimetype', b'application/epub+zip', compress_type=zipfile.ZIP_STORED)
                 for file in files:
                     if file.name != 'mimetype':
-                        zf.write(file, file.relative_to(temp_dir))
+                        zf.write(file, file.relative_to(root_dir))
                     file.unlink(missing_ok=True)
 
-        async def simple_download(url: str, fpath: Path):
+        async def simple_download(url: str, fpath: Path, headers: dict[str, str] | None = None):
             async with sem:
-                res = await self.client.get(url)
+                res = await self.client.get(url, headers=headers)
                 res.raise_for_status()
                 fpath.parent.mkdir(parents=True, exist_ok=True)
                 async with aiofiles.open(fpath, mode='wb') as f:
@@ -229,6 +229,7 @@ class RentaJapanClient:
 
         if 'CDN_URL' in jsvars and 'CDN_DATA_URL' in jsvars and 'CDN_CONTENTS_URL' in jsvars:
             # NOVEL
+            yield ("Fetching novel data", None)
             res_metadata: httpx.Response
             res_contents: httpx.Response
 
@@ -238,10 +239,42 @@ class RentaJapanClient:
             res_metadata.raise_for_status()
             res_contents.raise_for_status()
 
-            contents = json.loads(gzip.decompress(res_contents.content))
-            # (temp_dir / "contents.json").write_text(json.dumps(contents, indent=2, ensure_ascii=False))
+            raw_contents = res_contents.content
+            if raw_contents[:2] == b'\x1f\x8b':
+                raw_contents = gzip.decompress(raw_contents)
+            contents = json.loads(raw_contents)
             metadata = json.loads(res_metadata.text)
-            # (temp_dir / "metadata.json").write_text(json.dumps(metadata, indent=2, ensure_ascii=False))
+
+            yield ("Building EPUB", None)
+            images_to_download = await ViewNovelEpubBuilder.build(metadata, contents, temp_dir)
+
+            if images_to_download:
+                cdn_base = jsvars['CDN_URL'].rstrip('/')
+                img_headers = {"Referer": "https://renta.papy.co.jp/"}
+                total_images = len(images_to_download)
+                yield ("Downloading images", total_images)
+                tasks = [
+                    asyncio.create_task(
+                        simple_download(
+                            f"{cdn_base}/images/{img_name}?date=renta",
+                            save_path,
+                            headers=img_headers,
+                        )
+                    )
+                    for img_name, save_path in images_to_download.items()
+                ]
+                for task in asyncio.as_completed(tasks):
+                    await task
+                    yield ("Downloading images", total_images)
+
+            yield ("Packing EPUB", None)
+            build_dir = temp_dir / 'build'
+            epub_files = sorted(p for p in build_dir.rglob('*') if p.is_file())
+            title = metadata.get('title') or (metadata.get('titles') or [jsvars.get('PRD_ID', 'novel')])[0]
+            epub_path = target_dir / f"{getLegalPath(title)}.epub"
+            await asyncio.to_thread(zip_epub, epub_path, build_dir, epub_files)
+            shutil.rmtree(build_dir, ignore_errors=True)
+            yield ("Done", None)
             
 
         elif 'url_base' in jsvars and 'eKey' in jsvars and 'ext' in jsvars and 'max_page' in jsvars:
@@ -372,10 +405,6 @@ if __name__ == "__main__":
                         progress.advance(total_task)
                         progress.remove_task(task_id)
                         continue
-
-                    await client.download(
-                        viewer_url, output, progress=progress
-                    )
 
                     async for desc, total in client.download(
                         viewer_url, output, progress=progress

@@ -1,491 +1,579 @@
-import base64
-import gzip
-import mimetypes
-import shutil
-import aiofiles
 import asyncio
+import base64
+import mimetypes
+import posixpath
 import re
-
-from datetime import datetime, UTC
-from dataclasses import dataclass
-from lxml import etree
+import shutil
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any
+from urllib.parse import unquote
 
-from xor_engine import XorEngine
+import aiofiles
+from lxml import etree
 
-def sanitize_css(css_string: str):
-    """
-    Translated from Renta! Japan bundle.js in view_novel (New ePub Reader)
-    """
-    if not css_string:
-        return ""
-    
-    sanitized = css_string
-
-    # 1. 移除注释: /* ... */
-    sanitized = re.sub(r'/\*[\s\S]*?\*/', '', sanitized)
-
-    # 2. 移除 @ 规则 (media queries, keyframes, etc.)
-    # 模拟 JS 的 /@[^;{]+(?:;|\s*\{(?:[^{}]*|\{[^{}]*\})*\})/gi
-    at_rules_regex = re.compile(r'@[^;{]+(?:;|\s*\{(?:[^{}]*|\{[^{}]*\})*\})', re.IGNORECASE)
-    sanitized = at_rules_regex.sub('', sanitized)
-
-    # 3. 转换 body 选择器: "body .class" -> ".class"
-    sanitized = re.sub(r'(^|[\s,])body\s+([a-z0-9-_.#\[:]+)\s*\{', r'\1\2 {', sanitized, flags=re.IGNORECASE)
-
-    # 4. 处理 html/body 选择器，仅保留 border/outline 相关属性
-    def html_body_replacer(match):
-        selector = match.group(1)
-        declarations = match.group(2)
-        # 查找 border 或 outline 属性
-        borders = re.findall(r'\b(?:border|outline)(?:-[a-z-]+)*\s*:[^;]+;', declarations, re.IGNORECASE)
-        if borders:
-            return f"{selector.strip()}{{{''.join(borders)}}}"
-        return ""
-
-    html_body_regex = re.compile(
-        r'((?:^|[\s,])(?:html|body)(?:\.[a-z0-9-_]+|#[a-z0-9-_]+|:[a-z-]+)?)\s*\{([^}]*)\}',
-        re.IGNORECASE
-    )
-    sanitized = html_body_regex.sub(html_body_replacer, sanitized)
-
-    # 5. 移除根元素选择器 (svg, image, :not(svg))
-    root_elements_regex = re.compile(
-        r'(?:^|\s|,)(?::not\(svg\)|svg|image)(?:\.[a-z0-9-_]+|#[a-z0-9-_]+|:[a-z-]+)?(?:\s*[>+~]\s*|[^{,]*)\{[^}]*\}',
-        re.IGNORECASE
-    )
-    sanitized = root_elements_regex.sub('', sanitized)
-
-    # 6. 处理 -webkit-text-combine
-    sanitized = re.sub(r'-webkit-text-combine\s*:[^;{}]*', 'text-combine-upright: all', sanitized, flags=re.IGNORECASE)
-
-    # 7. 移除浏览器前缀属性 (-webkit-, -moz-, etc.)
-    sanitized = re.sub(r'([{;])\s*-(?:webkit|epub|moz|ms|o)-[a-z-]+\s*:[^;{}]+;', r'\1', sanitized, flags=re.IGNORECASE)
-
-    # 8. 将带有伪类的复杂选择器标记为未使用
-    sanitized = re.sub(r'[a-z0-9-_.\s]+:[a-z0-9-_()]+(?=\s*\{)', '.unused-selector', sanitized, flags=re.IGNORECASE)
-
-    # 9. 移除“有毒”属性（影响排版和定位的属性）
-    toxic_properties = [
-        "page-break-[a-z-]+",
-        "writing-mode",
-        "column-[a-z-]+",
-        "hyphens",
-        "float",
-        "position",
-        "clear",
-        "overflow(?:-x|-y)?"
-    ]
-    toxic_regex = re.compile(f"({'|'.join(toxic_properties)}):[^;]+;", re.IGNORECASE)
-    sanitized = toxic_regex.sub('', sanitized)
-
-    # 10. 移除空规则块
-    sanitized = re.sub(r'[^{}]+\{\s*\}', '', sanitized)
-    
-    # 11. 压缩多余空格
-    sanitized = re.sub(r'\s+', ' ', sanitized).strip()
-
-    # 12. 布局属性清理
-    layout_properties = [
-        "margin(?:-top|-bottom|-left|-right)?",
-        "padding(?:-top|-bottom|-left|-right)?",
-        "max-width",
-        "max-height",
-    ]
-    layout_regex = re.compile(rf"\b({'|'.join(layout_properties)})\s*:\s*[^;]+;", re.IGNORECASE)
-    absolute_sizing_regex = re.compile(r"\b(width|height)\s*:\s*([0-9.]+(px|%|cm|mm|in|pt|pc)|auto)\s*;", re.IGNORECASE)
-
-    def rule_block_replacer(match):
-        selector = match.group(1)
-        body = match.group(2)
-        
-        # 如果包含 'gaiji' (外字)，保留原始规则
-        if re.search(r'gaiji', selector, re.IGNORECASE):
-            return match.group(0)
-            
-        has_negative_text_indent = bool(re.search(r'\btext-indent\s*:\s*-', body))
-        
-        def layout_sub_replacer(m2):
-            prop = m2.group(1).lower()
-            # 如果有负向文本缩进，保留 padding-left 或 padding-top
-            if has_negative_text_indent and prop in ['padding-left', 'padding-top']:
-                return m2.group(0)
-            return ""
-
-        cleaned_body = layout_regex.sub(layout_sub_replacer, body)
-        cleaned_body = absolute_sizing_regex.sub('', cleaned_body)
-        return f"{selector}{{{cleaned_body}}}"
-
-    sanitized = re.sub(r'([^{}]+)\{([^}]*)\}', rule_block_replacer, sanitized)
-
-    # 13. 追加重置样式
-    reset_tags = "p, div, h1, h2, h3, h4, h5, h6, ol, ul, li, blockquote"
-    sanitized += f" {reset_tags} {{ margin-top: 0 !important; }}"
-    sanitized += " ol, ul { padding-left: 0 !important; }"
-
-    return sanitized
-
-class ViewNovelDecryptor:
-    xor = XorEngine()
-
-    @staticmethod
-    def decrypt_content(content: str, key: str):
-        '''
-        Decrypt content data of new view_novel (previous view_epub2)
-
-        XOR encrypted GZip data
-        
-        :param content: base64 encoded content data
-        :type content: str
-
-        :param key: USC1 (Client Key) in cookies
-        :type key: str
-        '''
-        b_content = base64.b64decode(content)
-        b_key = key.encode()
-
-        compressed = ViewNovelDecryptor.xor.xor_engine(b_content, b_key, 0)
-
-        return gzip.decompress(compressed)
-
-class XMLTool:
-    @staticmethod
-    def remove_attr(tree: etree, target_attr: str):
-        for el in tree.xpath(f'//*[@{target_attr}]'):
-            el.attrib.pop(target_attr, None)
-
-    @staticmethod
-    def generete_xhtml(
-        content: str, 
-        title: str, 
-        styles: list[str] | None = None, 
-        remove_attrs: list[str] | None = None,
-        desired_reading_direction: Literal['horizontal', 'vertical'] | None = None
-    ) -> str:
-        NSMAP = {
-            None: "http://www.w3.org/1999/xhtml",
-            "epub": "http://www.idpf.org/2007/ops"
-        }
-        
-        root = etree.Element("html", nsmap=NSMAP)
-        head = etree.SubElement(root, "head")
-        etree.SubElement(head, "meta", charset="utf-8")
-        etree.SubElement(head, "title").text = title
-
-        base_css = etree.SubElement(
-            head, 
-            "link", 
-            rel="stylesheet", 
-            type="text/css"
-        )
-        base_css.text = "*, *::before, *::after {{ margin: 0; padding: 0; box-sizing: border-box; }}"
-
-        if styles:
-            for css_name in styles:
-                etree.SubElement(
-                    head, 
-                    "link", 
-                    rel="stylesheet", 
-                    href=f"../style/{css_name}",
-                    type="text/css"
-                )
-        
-        body = etree.SubElement(root, "body")
-
-        if desired_reading_direction:
-            body = etree.SubElement(body, "div", **{
-                "style": 
-                    f"writing-mode: {'vertical-rl' if desired_reading_direction == 'vertical' else 'horizontal-tb'}; "
-                    "display: flex; justify-content: center; align-items: center;",
-                "class": "vrtl" if desired_reading_direction == 'vertical' else "hltr"
-            })
-        
-        wrapped_xml = f'''<div xmlns:epub="{NSMAP['epub']}">{content.strip()}</div>'''
-        wrapped_fragment = etree.fromstring(wrapped_xml)
-        fragment = wrapped_fragment[0]
-        if remove_attrs:
-            for attr in remove_attrs:
-                XMLTool.remove_attr(fragment, attr)
-        body.append(fragment)
-        
-        return etree.tostring(
-            root, 
-            encoding="utf-8", 
-            pretty_print=True, 
-            method="xml", 
-            doctype="<!DOCTYPE html>",
-            xml_declaration=True
-        ).decode()
+NS_OPF = "http://www.idpf.org/2007/opf"
+NS_DC = "http://purl.org/dc/elements/1.1/"
+NS_XHTML = "http://www.w3.org/1999/xhtml"
+NS_EPUB = "http://www.idpf.org/2007/ops"
+NS_SVG = "http://www.w3.org/2000/svg"
+NS_XLINK = "http://www.w3.org/1999/xlink"
+NS_XML = "http://www.w3.org/XML/1998/namespace"
 
 MIME_MAP = {
-    '.xhtml': 'application/xhtml+xml',
-    '.css': 'text/css',
-    '.otf': 'application/x-font-opentype',
-    '.ttf': 'application/x-font-truetype',
-    '.jpg': 'image/jpeg',
-    '.jpeg': 'image/jpeg',
-    '.png': 'image/png',
-    '.gif': 'image/gif',
+    ".xhtml": "application/xhtml+xml",
+    ".css": "text/css",
+    ".otf": "font/otf",
+    ".ttf": "font/ttf",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".svg": "image/svg+xml",
 }
 
+_EXTERNAL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+_CSS_RULE_RE = re.compile(r"([^{};@]+)\{([^{}]*)\}")
+_DATA_URI_RE = re.compile(r"^data:[^;]+;base64,(.+)$", re.DOTALL)
+
+
 def get_mimetype(filename: str) -> str:
-    ext = "." + filename.split('.')[-1].lower()
-    return MIME_MAP.get(ext, mimetypes.guess_type(filename)[0] or 'application/octet-stream')
+    ext = posixpath.splitext(filename)[1].lower()
+    return MIME_MAP.get(ext, mimetypes.guess_type(filename)[0] or "application/octet-stream")
 
-@dataclass
-class ViewNovelData:
-    id: str
-    title: str
-    language: str
-    creators: list[str]
-    spine_direction: str
-    nav: dict[str, dict[str, str | int]]
-    images: list[str]
 
-@dataclass
-class ViewNovelSection:
-    content: str
-    anchors: list[str]
-    start_index: int
-    end_index: int
-    filepath: str
-    desired_reading_direction: str | None = None
-    spread: str | None = None
+def _safe_rel_posix(path: str) -> str:
+    cleaned = posixpath.normpath(path.replace("\\", "/").lstrip("/"))
+    if cleaned in ("", ".") or cleaned.startswith("..") or "/../" in cleaned:
+        raise ValueError(f"Unsafe relative path in EPUB data: {path!r}")
+    return cleaned
 
-    decrypted: bool = False
 
-    def generete_xhtml(self, title: str, styles: list[str] | None = None, key: str | None = None):
-        if not self.decrypted:
-            if not key:
-                raise RuntimeError("Must decrypt section.data first")
+def _rel_href(from_file: str, to_file: str) -> str:
+    base_dir = posixpath.dirname(from_file) or "."
+    return posixpath.relpath(to_file, base_dir)
+
+
+def _make_xml_id(prefix: str, raw: str, used: set[str]) -> str:
+    sanitized = re.sub(r"[^A-Za-z0-9._-]", "_", raw)
+    if not sanitized or not re.match(r"^[A-Za-z_]", sanitized):
+        sanitized = f"{prefix}_{sanitized}"
+    candidate = sanitized
+    suffix = 1
+    while candidate in used:
+        suffix += 1
+        candidate = f"{sanitized}_{suffix}"
+    used.add(candidate)
+    return candidate
+
+
+def unscope_css(css_text: str) -> str:
+    """Restore standard EPUB CSS selectors from Renta v2 `.epub-root` scoping."""
+    if not css_text:
+        return ""
+
+    def _rewrite_rule(match: re.Match[str]) -> str:
+        raw_selectors = match.group(1)
+        body = match.group(2)
+        if ".epub-root" not in raw_selectors:
+            return match.group(0)
+
+        has_writing_mode = bool(re.search(r"\bwriting-mode\s*:", body, re.IGNORECASE))
+        lead_ws_match = re.match(r"^(\s*)", raw_selectors)
+        lead_ws = lead_ws_match.group(1) if lead_ws_match else ""
+
+        rewritten: list[str] = []
+        seen: set[str] = set()
+
+        def _add(sel: str) -> None:
+            if sel not in seen:
+                seen.add(sel)
+                rewritten.append(sel)
+
+        for part in raw_selectors.split(","):
+            s = re.sub(r"/\*[\s\S]*?\*/", "", part).strip()
+            if not s:
+                continue
+            if s == ".epub-root":
+                # Keep writing-mode on `html` only so `body` still inherits `<html class="vrtl">`.
+                _add("html")
+                if not has_writing_mode:
+                    _add("body")
+            elif re.match(r"^\.epub-root(?=[.#:\[])", s):
+                _add("body" + s[len(".epub-root"):])
+            elif re.match(r"^\.epub-root\s*[>+~]", s):
+                _add("body" + s[len(".epub-root"):])
+            elif re.match(r"^\.epub-root\s+", s):
+                _add(re.sub(r"^\.epub-root\s+", "", s, count=1))
             else:
-                self.content = ViewNovelDecryptor.decrypt_content(self.content, key)
-                self.decrypted = True
-        # return render_page_to_xhtml(self.content, sanitize_css(''.join(styles)), self.desired_reading_direction is None, self.desired_reading_direction)
-        return XMLTool.generete_xhtml(self.content, title, styles, ("data-index", ), self.desired_reading_direction)
+                _add(s)
 
-class ViewNovelContents:
-    sections: list[ViewNovelSection]
-    css: list[str]
+        return f"{lead_ws}{', '.join(rewritten)}{{{body}}}"
 
-    decrypted: bool = False
+    return _CSS_RULE_RE.sub(_rewrite_rule, css_text)
 
-    def __init__(self, sections: list[dict], css: list[str]):
-        self.sections = []
-        for section in sections:
-            self.sections.append(ViewNovelSection(**section))
-        self.css = css
 
-    def decrypt_sections(self, key: str):
-        for section in self.sections:
-            if section.decrypted: continue
-            section.content = ViewNovelDecryptor.decrypt_content(section.content, key).decode()
-            section.decrypted = True
-        self.decrypted = True
+def _rewrite_ref(
+    raw_ref: str,
+    section_filepath: str,
+    key_to_filepath: dict[str, str],
+    image_map: dict[str, str],
+) -> str:
+    if not raw_ref or raw_ref.startswith("#") or _EXTERNAL_SCHEME_RE.match(raw_ref):
+        return raw_ref
 
-    async def decrypt_sections_async(self, key: str):
-        async def _decrypt_section(idx: int, content: str):
-            return idx, (await asyncio.to_thread(
-                ViewNovelDecryptor.decrypt_content, content, key
-            )).decode()
-        
-        tasks = [
-            asyncio.create_task(_decrypt_section(i, section.content))
-            for i, section in enumerate(self.sections) if not section.decrypted
-        ]
-        for t in asyncio.as_completed(tasks):
-            i, decrypted = await t
-            self.sections[i].decrypted = True
-            self.sections[i].content = decrypted
-        
-        self.decrypted = True
+    path_part, sep, frag = raw_ref.partition("#")
+    decoded = unquote(path_part)
+
+    if decoded in key_to_filepath:
+        return f"{_rel_href(section_filepath, key_to_filepath[decoded])}{sep}{frag}"
+
+    img_name = decoded.removeprefix("images/") if decoded.startswith("images/") else decoded
+    if img_name in image_map:
+        return f"{_rel_href(section_filepath, image_map[img_name])}{sep}{frag}"
+
+    return raw_ref
+
+
+def rewrite_section_xhtml(
+    section: dict[str, Any],
+    section_filepath: str,
+    key_to_filepath: dict[str, str],
+    style_map: dict[str, str],
+    image_map: dict[str, str],
+) -> tuple[str, bool]:
+    """Re-inject `<link>` stylesheets and rewrite relative links/image paths in a section XHTML."""
+    root = etree.fromstring(section["xhtml"].encode("utf-8"))
+
+    head = root.find(f"{{{NS_XHTML}}}head")
+    if head is None:
+        head = etree.Element(f"{{{NS_XHTML}}}head")
+        root.insert(0, head)
+
+    for link_info in section.get("css_links", []):
+        css_key = link_info["key"]
+        if css_key not in style_map:
+            raise KeyError(f"Section {section['key']!r} references missing stylesheet {css_key!r}")
+
+        attrs: dict[str, str] = {
+            "rel": link_info.get("rel") or "stylesheet",
+            "type": "text/css",
+            "href": _rel_href(section_filepath, style_map[css_key]),
+        }
+        for opt_attr in ("class", "title", "media"):
+            val = link_info.get(opt_attr)
+            if val:
+                attrs[opt_attr] = val
+
+        link_el = etree.SubElement(head, f"{{{NS_XHTML}}}link", **attrs)
+        link_el.tail = "\n"
+
+    has_svg = False
+    xlink_href_attr = f"{{{NS_XLINK}}}href"
+
+    for el in root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        if el.tag == f"{{{NS_SVG}}}svg":
+            has_svg = True
+
+        for attr_name in ("href", "src", xlink_href_attr):
+            if attr_name in el.attrib:
+                old_val = el.attrib[attr_name]
+                new_val = _rewrite_ref(old_val, section_filepath, key_to_filepath, image_map)
+                if new_val != old_val:
+                    el.attrib[attr_name] = new_val
+
+    xml_bytes = etree.tostring(
+        root,
+        encoding="utf-8",
+        method="xml",
+        doctype="<!DOCTYPE html>",
+        xml_declaration=True,
+    )
+    return xml_bytes.decode("utf-8"), has_svg
+
 
 class ViewNovelEpubBuilder:
     @staticmethod
-    def generate_opf(nav_data: ViewNovelData, contents: ViewNovelContents) -> str:
-    # 定义命名空间
-        NS_OPF = "http://www.idpf.org/2007/opf"
-        NS_DC = "http://purl.org/dc/elements/1.1/"
-        
-        nsmap = {None: NS_OPF, 'dc': NS_DC}
-        
-        # 1. Root element
-        root = etree.Element(f"{{{NS_OPF}}}package", 
-                            nsmap=nsmap, 
-                            version="3.0", 
-                            unique_identifier="pub-id")
-
-        # 2. Metadata
-        metadata = etree.SubElement(root, f"{{{NS_OPF}}}metadata")
-        # Identifier
-        dc_id = etree.SubElement(metadata, f"{{{NS_DC}}}identifier", id="pub-id")
-        dc_id.text = nav_data.id
-        # Title
-        dc_title = etree.SubElement(metadata, f"{{{NS_DC}}}title")
-        dc_title.text = nav_data.title
-        # Language
-        dc_lang = etree.SubElement(metadata, f"{{{NS_DC}}}language")
-        dc_lang.text = nav_data.language
-        # Creators
-        for idx, creator in enumerate(nav_data.creators):
-            dc_creator = etree.SubElement(metadata, f"{{{NS_DC}}}creator", id=f"creator{idx + 1:>02d}")
-            dc_creator.text = creator
-        # Modification Date
-        meta_date = etree.SubElement(metadata, f"{{{NS_OPF}}}meta", property="dcterms:modified")
-        meta_date.text = datetime.now(UTC).isoformat()
-
-        # 3. Manifest
-        manifest = etree.SubElement(root, f"{{{NS_OPF}}}manifest")
-        
-        # 强制包含 nav.xhtml
-        etree.SubElement(manifest, f"{{{NS_OPF}}}item", 
-                        id="nav", href="nav.xhtml", 
-                        properties="nav", **{"media-type": "application/xhtml+xml"})
-
-        # 遍历内容文件 (XHTML)
-        added_files = set()
-        for section in contents.sections:
-            file_path = section.filepath
-            if file_path not in added_files:
-                item_id = file_path.replace('.', '_')
-                etree.SubElement(manifest, f"{{{NS_OPF}}}item", 
-                                id=item_id, href=f"xhtml/{section.filepath}", 
-                                **{"media-type": get_mimetype(file_path)})
-                added_files.add(file_path)
-
-        # 遍历图片
-        for idx, img in enumerate(nav_data.images):
-            img_id = img.replace('.', '_')
-            attrs = {"media-type": get_mimetype(img)}
-            if idx == 0:
-                img_id = "cover"
-                attrs["properties"] = "cover-image"
-            etree.SubElement(manifest, f"{{{NS_OPF}}}item", 
-                            id=img_id, href=f"image/{img}", 
-                            **attrs)
-            
-        css_id = f"style_css"
-        attrs = {"media-type": "text/css"}
-        etree.SubElement(manifest, f"{{{NS_OPF}}}item", 
-                        id=css_id, href=f"style/style.css", 
-                        **attrs)
-
-        # 4. Spine
-        spine = etree.SubElement(root, f"{{{NS_OPF}}}spine", **{"page-progression-direction": "rtl"})
-        
-        for section in contents.sections:
-            item_ref_id = section.filepath.replace('.', '_')
-            etree.SubElement(spine, f"{{{NS_OPF}}}itemref", idref=item_ref_id)
-
-        return etree.tostring(
-            root, pretty_print=True, 
-            encoding='utf-8', xml_declaration=True, doctype="<!DOCTYPE html>"
-        ).decode()
+    def _resolve_target_href(
+        target: dict[str, Any] | None,
+        nav_filepath: str,
+        key_to_filepath: dict[str, str],
+    ) -> str | None:
+        if not target:
+            return None
+        sec_key = target.get("section")
+        if not sec_key:
+            return None
+        if sec_key not in key_to_filepath:
+            raise KeyError(f"Navigation target references unknown section {sec_key!r}")
+        href = _rel_href(nav_filepath, key_to_filepath[sec_key])
+        anchor = target.get("anchor")
+        return f"{href}#{anchor}" if anchor else href
 
     @staticmethod
-    def generate_toc(nav_data: ViewNovelData):
-        NS_XHTML = "http://www.w3.org/1999/xhtml"
-        NS_EPUB = "http://www.idpf.org/2007/ops"
-        
-        nsmap = {None: NS_XHTML, 'epub': NS_EPUB}
-        
-        root = etree.Element(f"{{{NS_XHTML}}}html", nsmap=nsmap)
-        
-        # Head
+    def generate_nav(
+        metadata: dict[str, Any],
+        sections: list[dict[str, Any]],
+        key_to_filepath: dict[str, str],
+        nav_filepath: str = "nav.xhtml",
+    ) -> str:
+        language = metadata.get("language") or "ja"
+        title = metadata.get("title") or (metadata.get("titles") or [""])[0]
+
+        root = etree.Element(
+            f"{{{NS_XHTML}}}html",
+            nsmap={None: NS_XHTML, "epub": NS_EPUB},
+            **{f"{{{NS_XML}}}lang": language},
+        )
         head = etree.SubElement(root, f"{{{NS_XHTML}}}head")
-        title = etree.SubElement(head, f"{{{NS_XHTML}}}title")
-        title.text = nav_data.title
-        
-        # Body
+        etree.SubElement(head, f"{{{NS_XHTML}}}meta", charset="UTF-8")
+        etree.SubElement(head, f"{{{NS_XHTML}}}title").text = title
+
         body = etree.SubElement(root, f"{{{NS_XHTML}}}body")
-        nav = etree.SubElement(body, f"{{{NS_XHTML}}}nav", 
-                            **{f"{{{NS_EPUB}}}type": "toc"}, id="toc")
-        
-        h1 = etree.SubElement(nav, f"{{{NS_XHTML}}}h1")
-        h1.text = "Table of Contents"
-        
-        ol = etree.SubElement(nav, f"{{{NS_XHTML}}}ol")
-        
-        # 生成目录列表
-        for title_text, info in nav_data.nav.items():
-            li = etree.SubElement(ol, f"{{{NS_XHTML}}}li")
-            a = etree.SubElement(li, f"{{{NS_XHTML}}}a", href=f"xhtml/{info['file']}")
-            a.text = title_text
-            
+
+        toc_nav = etree.SubElement(
+            body,
+            f"{{{NS_XHTML}}}nav",
+            id="toc",
+            **{f"{{{NS_EPUB}}}type": "toc"},
+        )
+        toc_heading = "目次" if language.lower().startswith("ja") else "Table of Contents"
+        etree.SubElement(toc_nav, f"{{{NS_XHTML}}}h1").text = toc_heading
+
+        def _append_nav_list(parent: etree._Element, items: list[dict[str, Any]]) -> None:
+            ol = etree.SubElement(parent, f"{{{NS_XHTML}}}ol")
+            for item in items:
+                li = etree.SubElement(ol, f"{{{NS_XHTML}}}li")
+                href = ViewNovelEpubBuilder._resolve_target_href(
+                    item.get("target"), nav_filepath, key_to_filepath
+                )
+                label = item.get("label") or ""
+                if href:
+                    a = etree.SubElement(li, f"{{{NS_XHTML}}}a", href=href)
+                    a.text = label
+                else:
+                    span = etree.SubElement(li, f"{{{NS_XHTML}}}span")
+                    span.text = label
+
+                children = item.get("children") or []
+                if children:
+                    _append_nav_list(li, children)
+
+        nav_items = metadata.get("nav") or []
+        if not nav_items and sections:
+            nav_items = [
+                {
+                    "label": title or sections[0]["key"],
+                    "target": {"section": sections[0]["key"], "anchor": ""},
+                    "children": [],
+                }
+            ]
+        _append_nav_list(toc_nav, nav_items)
+
+        landmarks = metadata.get("landmarks") or []
+        if landmarks:
+            lm_nav = etree.SubElement(
+                body,
+                f"{{{NS_XHTML}}}nav",
+                id="landmarks",
+                **{f"{{{NS_EPUB}}}type": "landmarks"},
+            )
+            etree.SubElement(lm_nav, f"{{{NS_XHTML}}}h1").text = "Guide"
+            lm_ol = etree.SubElement(lm_nav, f"{{{NS_XHTML}}}ol")
+            for lm in landmarks:
+                href = ViewNovelEpubBuilder._resolve_target_href(
+                    lm.get("target"), nav_filepath, key_to_filepath
+                )
+                if not href or not lm.get("type"):
+                    continue
+                li = etree.SubElement(lm_ol, f"{{{NS_XHTML}}}li")
+                a = etree.SubElement(
+                    li,
+                    f"{{{NS_XHTML}}}a",
+                    href=href,
+                    **{f"{{{NS_EPUB}}}type": lm["type"]},
+                )
+                a.text = lm.get("label") or lm["type"]
+
         return etree.tostring(
-            root, pretty_print=True, 
-            encoding='utf-8', xml_declaration=True, doctype="<!DOCTYPE html>"
-        ).decode()
-    
+            root,
+            pretty_print=True,
+            encoding="utf-8",
+            method="xml",
+            doctype="<!DOCTYPE html>",
+            xml_declaration=True,
+        ).decode("utf-8")
+
     @staticmethod
-    async def build(data_json: dict, contents_json: dict, key: str, target_dir: Path) -> dict[str, Path]:
-        if (build_dir := target_dir / 'build').exists():
+    def generate_opf(
+        metadata: dict[str, Any],
+        sections: list[dict[str, Any]],
+        key_to_filepath: dict[str, str],
+        section_svg_flags: dict[str, bool],
+        style_map: dict[str, str],
+        image_map: dict[str, str],
+        nav_filepath: str = "nav.xhtml",
+    ) -> str:
+        epub_version = metadata.get("epub_version") or "3.0"
+        root = etree.Element(
+            f"{{{NS_OPF}}}package",
+            nsmap={None: NS_OPF, "dc": NS_DC},
+            version=epub_version,
+            prefix="rendition: http://www.idpf.org/vocab/rendition/#",
+            **{"unique-identifier": "pub-id"},
+        )
+
+        # 1. Metadata
+        meta_el = etree.SubElement(root, f"{{{NS_OPF}}}metadata")
+
+        dc_id = etree.SubElement(meta_el, f"{{{NS_DC}}}identifier", id="pub-id")
+        dc_id.text = metadata["id"]
+
+        titles = [t for t in (metadata.get("titles") or []) if t]
+        if not titles and metadata.get("title"):
+            titles = [metadata["title"]]
+        for idx, t in enumerate(titles, start=1):
+            dc_title = etree.SubElement(meta_el, f"{{{NS_DC}}}title", id=f"title{idx:02d}")
+            dc_title.text = t
+
+        for idx, creator in enumerate(metadata.get("creators") or [], start=1):
+            if creator:
+                dc_creator = etree.SubElement(meta_el, f"{{{NS_DC}}}creator", id=f"creator{idx:02d}")
+                dc_creator.text = creator
+
+        dc_lang = etree.SubElement(meta_el, f"{{{NS_DC}}}language")
+        dc_lang.text = metadata.get("language") or "ja"
+
+        if metadata.get("publisher"):
+            etree.SubElement(meta_el, f"{{{NS_DC}}}publisher").text = metadata["publisher"]
+
+        if metadata.get("date"):
+            etree.SubElement(meta_el, f"{{{NS_DC}}}date").text = metadata["date"]
+
+        modified = etree.SubElement(meta_el, f"{{{NS_OPF}}}meta", property="dcterms:modified")
+        modified.text = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        book_layout = metadata.get("layout")
+        if book_layout in ("reflowable", "pre-paginated"):
+            etree.SubElement(meta_el, f"{{{NS_OPF}}}meta", property="rendition:layout").text = book_layout
+
+        book_spread = metadata.get("spread")
+        if book_spread in ("none", "landscape", "portrait", "both", "auto"):
+            etree.SubElement(meta_el, f"{{{NS_OPF}}}meta", property="rendition:spread").text = book_spread
+
+        # 2. Manifest
+        manifest = etree.SubElement(root, f"{{{NS_OPF}}}manifest")
+        used_ids: set[str] = {"nav"}
+
+        etree.SubElement(
+            manifest,
+            f"{{{NS_OPF}}}item",
+            id="nav",
+            href=nav_filepath,
+            properties="nav",
+            **{"media-type": "application/xhtml+xml"},
+        )
+
+        for css_key, css_href in style_map.items():
+            etree.SubElement(
+                manifest,
+                f"{{{NS_OPF}}}item",
+                id=_make_xml_id("css", css_key, used_ids),
+                href=css_href,
+                **{"media-type": "text/css"},
+            )
+
+        cover_image = metadata.get("cover_image")
+        cover_item_id: str | None = None
+        for img_name, img_href in image_map.items():
+            attrs: dict[str, str] = {"media-type": get_mimetype(img_name)}
+            if cover_image and img_name == cover_image:
+                img_id = _make_xml_id("cover", "cover-image", used_ids)
+                attrs["properties"] = "cover-image"
+                cover_item_id = img_id
+            else:
+                img_id = _make_xml_id("img", img_name, used_ids)
+            etree.SubElement(manifest, f"{{{NS_OPF}}}item", id=img_id, href=img_href, **attrs)
+
+        if cover_item_id:
+            etree.SubElement(meta_el, f"{{{NS_OPF}}}meta", name="cover", content=cover_item_id)
+
+        filepath_to_id: dict[str, str] = {}
+        for section in sections:
+            sec_key = section["key"]
+            sec_href = key_to_filepath[sec_key]
+            if sec_href in filepath_to_id:
+                continue
+            item_id = _make_xml_id("sec", sec_href, used_ids)
+            filepath_to_id[sec_href] = item_id
+            attrs = {"media-type": "application/xhtml+xml"}
+            if section_svg_flags.get(sec_key):
+                attrs["properties"] = "svg"
+            etree.SubElement(manifest, f"{{{NS_OPF}}}item", id=item_id, href=sec_href, **attrs)
+
+        # 3. Spine
+        spine_attrs: dict[str, str] = {}
+        direction = metadata.get("direction")
+        if direction in ("rtl", "ltr", "default"):
+            spine_attrs["page-progression-direction"] = direction
+        spine = etree.SubElement(root, f"{{{NS_OPF}}}spine", **spine_attrs)
+
+        for section in sections:
+            sec_href = key_to_filepath[section["key"]]
+            ref_attrs: dict[str, str] = {"idref": filepath_to_id[sec_href]}
+            if section.get("linear") is False:
+                ref_attrs["linear"] = "no"
+
+            props: list[str] = []
+            forced_side = section.get("forced_side")
+            if forced_side == "left":
+                props.append("page-spread-left")
+            elif forced_side == "right":
+                props.append("page-spread-right")
+            elif forced_side == "center":
+                props.append("rendition:page-spread-center")
+
+            sec_layout = section.get("layout")
+            if sec_layout in ("reflowable", "pre-paginated") and sec_layout != book_layout:
+                props.append(f"rendition:layout-{sec_layout}")
+
+            sec_spread = section.get("spread_policy")
+            if sec_spread in ("none", "landscape", "portrait", "both", "auto") and sec_spread != book_spread:
+                props.append(f"rendition:spread-{sec_spread}")
+
+            if props:
+                ref_attrs["properties"] = " ".join(props)
+
+            etree.SubElement(spine, f"{{{NS_OPF}}}itemref", **ref_attrs)
+
+        return etree.tostring(
+            root,
+            pretty_print=True,
+            encoding="utf-8",
+            method="xml",
+            xml_declaration=True,
+        ).decode("utf-8")
+
+    @staticmethod
+    async def build(
+        metadata_json: dict[str, Any],
+        contents_json: dict[str, Any],
+        target_dir: Path,
+    ) -> dict[str, Path]:
+        """
+        Build an EPUB 3 directory tree under `target_dir / 'build'` from Renta v2 JSON data.
+
+        Returns a mapping `{image_filename: local_save_path}` for remote images to be downloaded.
+        """
+        meta_ver = metadata_json.get("version")
+        cont_ver = contents_json.get("version")
+        if meta_ver != 2 or cont_ver != 2:
+            raise ValueError(f"Unsupported novel JSON version: metadata={meta_ver}, contents={cont_ver}")
+
+        build_dir = target_dir / "build"
+        if build_dir.exists():
             shutil.rmtree(build_dir)
 
-        OEBPS_dir = build_dir / 'OEBPS'
-        OEBPS_dir.mkdir(parents=True, exist_ok=True)
+        oebps_dir = build_dir / "OEBPS"
+        images_dir = oebps_dir / "images"
+        style_dir = oebps_dir / "style"
+        meta_inf_dir = build_dir / "META-INF"
+        for d in (oebps_dir, images_dir, style_dir, meta_inf_dir):
+            d.mkdir(parents=True, exist_ok=True)
 
-        images_dir = OEBPS_dir / 'image'
-        images_dir.mkdir(parents=True, exist_ok=True)
+        sections: list[dict[str, Any]] = contents_json["sections"]
+        key_to_filepath: dict[str, str] = {}
+        for section in sections:
+            raw_fp = section.get("filepath") or section["key"]
+            key_to_filepath[section["key"]] = _safe_rel_posix(raw_fp)
 
-        xhtml_dir = OEBPS_dir / 'xhtml'
-        xhtml_dir.mkdir(parents=True, exist_ok=True)
+        stylesheets: dict[str, str] = contents_json.get("stylesheets") or {}
+        style_map: dict[str, str] = {
+            css_key: _safe_rel_posix(f"style/{css_key}")
+            for css_key in stylesheets
+        }
 
-        style_dir = OEBPS_dir/ 'style'
-        style_dir.mkdir(parents=True, exist_ok=True)
+        # Collect inline images (PHP encodes empty assoc arrays as `[]`, non-empty as `{name: data_uri}`)
+        raw_inline = contents_json.get("inline_images")
+        inline_images: dict[str, str] = raw_inline if isinstance(raw_inline, dict) else {}
 
-        data = ViewNovelData(**data_json)
-        contents = ViewNovelContents(**contents_json)
+        image_map: dict[str, str] = {}
+        remote_images: dict[str, Path] = {}
+        for img_name in metadata_json.get("images") or []:
+            safe_img = _safe_rel_posix(f"images/{img_name}")
+            image_map[img_name] = safe_img
+            if img_name not in inline_images:
+                remote_images[img_name] = oebps_dir / safe_img
 
-        await contents.decrypt_sections_async(key)
+        for img_name in inline_images:
+            if img_name not in image_map:
+                image_map[img_name] = _safe_rel_posix(f"images/{img_name}")
 
-        async def write_file(filepath: Path, content: str):
+        async def _write_text(filepath: Path, text: str) -> None:
             filepath.parent.mkdir(parents=True, exist_ok=True)
-            async with aiofiles.open(filepath, mode='w', encoding='utf-8') as f:
-                await f.write(content)
-        
-        title_map = {body['file']: title for title, body in data.nav.items()}
-        styles = [f"style.css"]
+            async with aiofiles.open(filepath, mode="w", encoding="utf-8", newline="\n") as f:
+                await f.write(text.replace("\r\n", "\n"))
 
-        tasks = [
-            asyncio.create_task(
-                write_file(OEBPS_dir / "standard.opf", ViewNovelEpubBuilder.generate_opf(data, contents))
-            ),
-            asyncio.create_task(
-                write_file(OEBPS_dir / "nav.xhtml", ViewNovelEpubBuilder.generate_toc(data))
+        async def _write_bytes(filepath: Path, payload: bytes) -> None:
+            filepath.parent.mkdir(parents=True, exist_ok=True)
+            async with aiofiles.open(filepath, mode="wb") as f:
+                await f.write(payload)
+
+        tasks: list[asyncio.Task[Any]] = []
+
+        # Write inline images directly if present
+        for img_name, data_uri in inline_images.items():
+            m = _DATA_URI_RE.match(data_uri)
+            if not m:
+                raise ValueError(f"Unsupported inline_images entry format for {img_name!r}")
+            img_bytes = base64.b64decode(m.group(1))
+            tasks.append(asyncio.create_task(_write_bytes(oebps_dir / image_map[img_name], img_bytes)))
+
+        # Write unscoped stylesheets
+        for css_key, css_text in stylesheets.items():
+            tasks.append(
+                asyncio.create_task(_write_text(oebps_dir / style_map[css_key], unscope_css(css_text)))
             )
-        ]
-        tasks.extend(
-            asyncio.create_task(
-                write_file(xhtml_dir / section.filepath, section.generete_xhtml(
-                    title_map.get(section.filepath, ""), 
-                    (styles if section.desired_reading_direction else None)
-                ))
+
+        # Rewrite and write section XHTML files
+        section_svg_flags: dict[str, bool] = {}
+        for section in sections:
+            sec_key = section["key"]
+            sec_fp = key_to_filepath[sec_key]
+            xhtml_text, has_svg = rewrite_section_xhtml(
+                section, sec_fp, key_to_filepath, style_map, image_map
             )
-            for section in contents.sections
+            section_svg_flags[sec_key] = has_svg
+            tasks.append(asyncio.create_task(_write_text(oebps_dir / sec_fp, xhtml_text)))
+
+        # Generate and write NAV, OPF, and container.xml
+        nav_xhtml = ViewNovelEpubBuilder.generate_nav(metadata_json, sections, key_to_filepath)
+        opf_xml = ViewNovelEpubBuilder.generate_opf(
+            metadata_json,
+            sections,
+            key_to_filepath,
+            section_svg_flags,
+            style_map,
+            image_map,
         )
-        tasks.append(
-            asyncio.create_task(
-                write_file(style_dir / f"style.css", sanitize_css(''.join(contents.css)))
-            )
+        container_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">\n'
+            '  <rootfiles>\n'
+            '    <rootfile full-path="OEBPS/standard.opf" media-type="application/oebps-package+xml"/>\n'
+            '  </rootfiles>\n'
+            '</container>\n'
         )
+
+        tasks.append(asyncio.create_task(_write_text(oebps_dir / "nav.xhtml", nav_xhtml)))
+        tasks.append(asyncio.create_task(_write_text(oebps_dir / "standard.opf", opf_xml)))
+        tasks.append(asyncio.create_task(_write_text(meta_inf_dir / "container.xml", container_xml)))
 
         await asyncio.gather(*tasks)
 
-        meta_inf_dir = build_dir / "META-INF"
-        meta_inf_dir.mkdir(parents=True, exist_ok=True)
-        await write_file(
-            meta_inf_dir / "container.xml", 
-            '<?xml version="1.0" encoding="UTF-8"?>'
-            '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
-            '<rootfiles>'
-            '<rootfile full-path="OEBPS/standard.opf" media-type="application/oebps-package+xml"/>'
-            '</rootfiles>'
-            '</container>'
-        )
-
-        return {
-            img: images_dir / img
-            for img in data.images
-        }
+        return remote_images
