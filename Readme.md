@@ -121,7 +121,7 @@ python renta_client.py series 123456
 * Renta! Japan
 
   | 类型 | 输出格式 |
-  | --- | --- | --- | --- |
+  | --- | --- |
   | 文学 | ePub（复原） |
   | 纯图像 | CBZ（原图） |
 
