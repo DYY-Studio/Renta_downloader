@@ -59,7 +59,30 @@ class Book:
     is_free: bool
     read_url: str
 
-JS_EXTRACT = re.compile(r'\b(?:var|let|const)\s+([a-zA-Z_$][\w$]*)\s*=\s*(?:parseInt\(|")?([^;\n]+)(?:")? *?;')
+_JS_COMMENT_OR_STRING = re.compile(
+    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|/\*[\s\S]*?\*/|//[^\n]*'
+)
+JS_EXTRACT = re.compile(
+    r'\b(?:var|let|const)\s+([a-zA-Z_$][\w$]*)\s*=\s*(?:parseInt\(\s*)?'
+    r'(?:"((?:\\.|[^"\\])*)"|\'((?:\\.|[^\'\\])*)\'|([^\s;,\)]+))'
+    r'(?:\s*\))?\s*;'
+)
+
+
+def extract_js_vars(script: str) -> dict[str, str]:
+    stripped = _JS_COMMENT_OR_STRING.sub(
+        lambda m: m.group(0) if m.group(0)[0] in ('"', "'") else '',
+        script,
+    )
+    result: dict[str, str] = {}
+    for name, dq, sq, bare in JS_EXTRACT.findall(stripped):
+        if dq:
+            result[name] = unescapeJS(dq)
+        elif sq:
+            result[name] = unescapeJS(sq)
+        else:
+            result[name] = bare
+    return result
 
 class RentaJapanClient:
     # WEB_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:149.0) Gecko/20100101 Firefox/149.0"
@@ -225,7 +248,7 @@ class RentaJapanClient:
         viewer = BeautifulSoup(res.text, 'lxml')
         script = viewer.select_one('script').text
 
-        jsvars = {item[0]: unescapeJS(item[1].strip("\"\'")) for item in re.findall(JS_EXTRACT, script)}
+        jsvars = extract_js_vars(script)
 
         if 'CDN_URL' in jsvars and 'CDN_DATA_URL' in jsvars and 'CDN_CONTENTS_URL' in jsvars:
             # NOVEL
@@ -279,7 +302,74 @@ class RentaJapanClient:
 
         elif 'url_base' in jsvars and 'eKey' in jsvars and 'ext' in jsvars and 'max_page' in jsvars:
             # COMIC
-            pass
+            url_base = jsvars['url_base'].rstrip('/')
+            ekey = bytes.fromhex(jsvars['eKey'])
+            ext = jsvars['ext'].lstrip('.') or 'jpg'
+            max_page = int(jsvars['max_page'])
+            open_lr = jsvars.get('openLR')
+            title = (
+                viewer.title.text.strip()
+                if viewer.title and viewer.title.text and viewer.title.text.strip()
+                else jsvars.get('prd_id', 'comic')
+            )
+
+            def decrypt_page(raw: bytes) -> bytes:
+                if len(raw) < 28:
+                    raise ValueError(f"Encrypted page payload too short: {len(raw)} bytes")
+                cipher = AES.new(key=ekey, mode=AES.MODE_GCM, nonce=raw[:12])
+                return cipher.decrypt_and_verify(raw[28:], raw[12:28])
+
+            cbz_lock = asyncio.Lock()
+            page_headers = {"Referer": "https://renta.papy.co.jp/"}
+
+            async def fetch_comic_page(page_num: int, zf: zipfile.ZipFile):
+                async with sem:
+                    res_page = await self.client.get(
+                        f"{url_base}/{page_num:04d}.bin",
+                        headers=page_headers,
+                    )
+                    res_page.raise_for_status()
+                    plain = await asyncio.to_thread(decrypt_page, res_page.content)
+                    async with cbz_lock:
+                        zf.writestr(f"{page_num:04d}.{ext}", plain)
+
+            target_dir.mkdir(parents=True, exist_ok=True)
+            cbz_path = target_dir / f"{getLegalPath(title)}.cbz"
+            tmp_cbz_path = cbz_path.with_suffix(".cbz.part")
+
+            manga_dir: Literal['Yes', 'No', 'Unknown', 'YesAndRightToLeft'] = (
+                'YesAndRightToLeft' if open_lr == '1' else ('No' if open_lr == '0' else 'Unknown')
+            )
+            comic_info = ComicInfoMetadata(
+                Title=title,
+                LanguageISO='en' if jsvars.get('en_flag') == '1' else 'ja',
+                PageCount=max_page,
+                Manga=manga_dir,
+            ).generate_xml()
+
+            try:
+                with zipfile.ZipFile(tmp_cbz_path, mode='w', compression=zipfile.ZIP_STORED) as zf:
+                    zf.writestr('ComicInfo.xml', comic_info)
+                    yield ("Downloading comic", max_page)
+                    tasks = [
+                        asyncio.create_task(fetch_comic_page(page_num, zf))
+                        for page_num in range(1, max_page + 1)
+                    ]
+                    try:
+                        for task in asyncio.as_completed(tasks):
+                            await task
+                            yield ("Downloading comic", max_page)
+                    except BaseException:
+                        for task in tasks:
+                            task.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                        raise
+                tmp_cbz_path.replace(cbz_path)
+            except BaseException:
+                tmp_cbz_path.unlink(missing_ok=True)
+                raise
+
+            yield ("Done", None)
         
 if __name__ == "__main__":
     import typer
